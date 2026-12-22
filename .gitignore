@@ -5,12 +5,15 @@
 # never be.
 
 # ── Secrets. Committing any of these publishes them. ──────────────────────────
-config/api_keys.json          # your Gemini API key, plus per-plugin credentials
-config/certs/                 # the dashboard's TLS private key and certificate
-config/whatsapp_web/          # a LINKED WhatsApp session — committing it hands
-                              # somebody your WhatsApp account, not just a key
-**/token*.json                # Google OAuth tokens (Gmail / Calendar plugins)
-**/client_secret*.json        # Google OAuth client secrets
+# API keys and per-plugin credentials
+config/api_keys.json
+# Dashboard TLS private key and certificate
+config/certs/
+# Linked WhatsApp account session
+config/whatsapp_web/
+# Google OAuth tokens and client secrets
+**/token*.json
+**/client_secret*.json
 *credentials*.json
 .env
 .env.*
@@ -48,3 +51,20 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# ── Machine-local state, history, and generated artifacts ─────────────────────
+cloud_state/
+config/project_briefs/
+memory/tasks/
+memory/routines.json
+reports/
+.pytest_cache/
+
+# ── Downloaded runtime assets ─────────────────────────────────────────────────
+providers/voices/
+
+# ── Local editor/debug backups ────────────────────────────────────────────────
+*.backup
+*.openwake-backup
+*.tray-edit-backup
+backup_*/

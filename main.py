@@ -55,6 +55,10 @@ from memory.memory_manager import (
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
 )
+from core.assistant_experience import (
+    DailyBriefingTracker, entered_home, greeting_for, is_home_state,
+    home_assistant_state, is_morning_briefing_request,
+)
 
 # The file-backed tools (open_app, web_search, browser_control, …) are no longer
 # imported or declared here — they self-describe via a TOOL dict in their own
@@ -75,6 +79,7 @@ from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_plugin_config, get_plugin_enabled, save_plugin_config,
 )
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
@@ -84,6 +89,14 @@ from core                      import audio_devices
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
+from core.clap_wake            import DoubleClapWakeDetector
+from core.wake_service         import (
+    MAIN_INSTANCE_MUTEX,
+    MICROPHONE_MUTEX,
+    apply_background_wake_settings,
+    restore_main_window,
+    try_acquire_mutex,
+)
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
@@ -381,6 +394,14 @@ TOOL_DECLARATIONS = [
     # tools live in their own action file and are auto-discovered by
     # core.action_loader (see JarvisLive.__init__).
     {
+        "name": "local_datetime",
+        "description": (
+            "Returns the computer's current local date, time, and time zone. "
+            "Use for an exact current date or time, especially during a briefing."
+        ),
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
         "name": "system_status",
         "description": (
             "Returns real-time system metrics: CPU usage, RAM, GPU load, CPU temperature, "
@@ -595,6 +616,9 @@ class JarvisLive:
         self.audio_in_queue       = None
         self.out_queue            = None
         self._loop                     = None
+        self._run_task: asyncio.Task | None = None
+        self._shutdown_requested = threading.Event()
+        self._shutdown_lock = threading.Lock()
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
@@ -666,7 +690,13 @@ class JarvisLive:
         self._resume_handle: str | None = None
         self._turn_done_event: asyncio.Event | None = None
         self._dashboard     = None
-        self._briefing_sent    = False          # morning briefing fires once per process
+        self._briefing_state = DailyBriefingTracker()
+        self._briefing_lock = asyncio.Lock()
+        self._announcement_lock = asyncio.Lock()
+        self._activation_response_lock = threading.Lock()
+        self._activation_response_pending = False
+        self._briefing_sent_date = ""
+        self._activation_greeting_sent = False
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
@@ -701,6 +731,7 @@ class JarvisLive:
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        self.ui.prepare_whatsapp_voice = None
 
         # Tool access for plugins that ORCHESTRATE other tools rather than doing
         # a job themselves — screen_agent is the first, and the reason this
@@ -758,6 +789,14 @@ class JarvisLive:
         self._awake            = not self._wake_enabled
         self._wake_detector: WakeWordDetector | None = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
+        self._clap_wake_detector = DoubleClapWakeDetector(
+            on_detect=self._on_double_clap_detected,
+            logger=lambda m: self.ui.write_log(f"SYS: {m}"),
+        )
+        self._clap_wake_enabled = False
+        self._clap_wake_settings_key = None
+        self._clap_input_lock_logged = False
+        self._refresh_clap_wake_settings()
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -773,6 +812,7 @@ class JarvisLive:
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+        self.ui.on_double_clap_toggle = self._ui_double_clap_toggle
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
@@ -798,19 +838,250 @@ class JarvisLive:
         """Called from the detector thread when 'Hey_Jarvis' is heard."""
         self.wake(reason="wake word")
 
-    def wake(self, reason: str = "wake word") -> None:
+    def _on_double_clap_detected(self) -> None:
+        """Wake KAREN and restore the window after a double clap."""
+        self.ui.write_log("SYS: Double clap detected; restoring the KAREN window.")
+        self.wake(reason="double clap")
+        self.ui.restore_window()
+
+    def _refresh_clap_wake_settings(self) -> None:
+        settings = get_plugin_config("double_clap_wake")
+        enabled = bool(settings.get("enabled", True))
+        sensitivity = settings.get("sensitivity", 7)
+        interval = settings.get("interval_seconds", 0.5)
+        settings_key = (enabled, str(sensitivity), str(interval))
+        if settings_key != self._clap_wake_settings_key:
+            self._clap_wake_detector.configure(
+                enabled=enabled,
+                sensitivity=sensitivity,
+                interval=interval,
+            )
+            self._clap_wake_settings_key = settings_key
+        self._clap_wake_enabled = enabled
+        self.ui.set_double_clap_wake_enabled(enabled)
+        try:
+            apply_background_wake_settings(
+                enabled,
+                autostart=bool(settings.get("autostart", False)),
+                project_root=BASE_DIR,
+                launch_when_closed=bool(
+                    settings.get("launch_when_closed", False)
+                ),
+            )
+        except Exception as exc:
+            print(f"[Wake] Background service setup failed: {exc}")
+            self.ui.write_log(f"SYS: Background wake service unavailable: {exc}")
+
+    def _ui_double_clap_toggle(self, enabled: bool) -> None:
+        save_plugin_config("double_clap_wake", {"enabled": bool(enabled)})
+        self._refresh_clap_wake_settings()
+
+    def request_shutdown(self) -> None:
+        """Stop the voice session so its microphone context closes cleanly."""
+        with self._shutdown_lock:
+            if self._shutdown_requested.is_set():
+                return
+            self._shutdown_requested.set()
+        loop = self._loop
+        task = self._run_task
+        if loop is not None and loop.is_running() and task is not None:
+            loop.call_soon_threadsafe(task.cancel)
+        detector = getattr(self, "_wake_detector", None)
+        if detector is not None:
+            detector.stop()
+        try:
+            self.set_push_to_talk(False)
+        except Exception as exc:
+            print(f"[KAREN] Push-to-talk shutdown: {exc}")
+
+    def wake(self, reason: str = "wake word", announce: bool = True) -> None:
         if self._awake:
             return
         self._awake = True
         self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
+        self._activation_greeting_sent = False
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
         self.ui.write_log(f"SYS: Awake — {reason}.")
+        if announce:
+            self._schedule_activation_response(reason)
+
+    def _schedule_activation_response(self, reason: str) -> None:
+        loop = getattr(self, "_loop", None)
+        if not loop or not loop.is_running():
+            return
+        with self._activation_response_lock:
+            if self._activation_response_pending:
+                return
+            self._activation_response_pending = True
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._handle_activation_response(reason, allow_briefing=True), loop
+            )
+            future.add_done_callback(self._activation_response_finished)
+        except Exception as e:
+            with self._activation_response_lock:
+                self._activation_response_pending = False
+            self.ui.write_log(f"SYS: Could not schedule the greeting: {e}")
+
+    def _activation_response_finished(self, future) -> None:
+        try:
+            self._log_activation_failure(future)
+        finally:
+            with self._activation_response_lock:
+                self._activation_response_pending = False
+
+    def _log_activation_failure(self, future) -> None:
+        try:
+            future.result()
+        except Exception as e:
+            print(f"[Greeting] {type(e).__name__}: {e}")
+            self.ui.write_log("SYS: The activation greeting could not be delivered.")
+
+    def _auto_briefing_enabled(self) -> bool:
+        try:
+            if not get_brief_enabled():
+                return False
+            if self._routines is None:
+                return True
+            routine = self._routines.find_builtin("briefing")
+            return bool(
+                routine
+                and routine.get("enabled")
+                and (routine.get("trigger") or {}).get("type") == "startup"
+            )
+        except Exception as e:
+            print(f"[Briefing] Could not read automatic briefing setting: {e}")
+            return False
+
+    async def _handle_activation_response(self, reason: str,
+                                          allow_briefing: bool) -> None:
+        observed_speech = self._last_user_speech
+        await asyncio.sleep(1.2)
+        if self._last_user_speech != observed_speech:
+            self._activation_greeting_sent = True
+            return
+        if not self._routine_ready():
+            return
+
+        if allow_briefing and self._auto_briefing_enabled():
+            try:
+                already_delivered = self._briefing_state.delivered_today()
+            except Exception as e:
+                self.ui.write_log(f"SYS: Daily briefing state unavailable: {e}")
+                already_delivered = True
+            if not already_delivered:
+                await self._send_startup_briefing()
+                return
+
+        await self._send_activation_greeting(reason)
+
+    async def _send_activation_greeting(self, reason: str = "activation") -> None:
+        if self._activation_greeting_sent or not self.session:
+            return
+        async with self._announcement_lock:
+            if (self._activation_greeting_sent or not self.session
+                    or not self._routine_ready() or self._tail_active()):
+                return
+            phrase = greeting_for(datetime.now().astimezone())
+            prompt = (
+                f"Say exactly this short, professional greeting in a natural voice: "
+                f"'{phrase}' Do not add a question or call any tools."
+            )
+            if self._turn_done_event:
+                self._turn_done_event.clear()
+            await self.session.send_client_content(
+                turns={"role": "user", "parts": [{"text": prompt}]},
+                turn_complete=True,
+            )
+            self._activation_greeting_sent = True
+            self._last_user_speech = time.monotonic()
+            print(f"[KAREN] Activation greeting sent ({reason}).")
+
+    async def _run_welcome_home_watch(self) -> None:
+        """Speak only after a configured tracker reports an away-to-home change."""
+        previous_state = None
+        pending_arrival = False
+        settings_key = None
+        last_error_log = 0.0
+        while True:
+            try:
+                settings = get_plugin_config("welcome_home")
+                enabled = (get_plugin_enabled("welcome_home")
+                           and bool(settings.get("enabled", False)))
+                if not enabled:
+                    previous_state = None
+                    pending_arrival = False
+                    settings_key = None
+                else:
+                    home_state = str(settings.get("home_state") or "home").strip()
+                    current_key = (
+                        str(settings.get("base_url") or "").strip(),
+                        str(settings.get("access_token") or "").strip(),
+                        str(settings.get("entity_id") or "").strip(),
+                        home_state.casefold(),
+                    )
+                    if current_key != settings_key:
+                        previous_state = None
+                        pending_arrival = False
+                        settings_key = current_key
+
+                    current_state = None
+                    try:
+                        current_state = await asyncio.to_thread(
+                            home_assistant_state, settings
+                        )
+                        if previous_state is not None and entered_home(
+                                previous_state, current_state, home_state):
+                            pending_arrival = True
+                        elif pending_arrival and not is_home_state(
+                                current_state, home_state):
+                            pending_arrival = False
+                        previous_state = current_state
+                    except Exception as e:
+                        previous_state = None
+                        pending_arrival = False
+                        if time.monotonic() - last_error_log >= 300:
+                            last_error_log = time.monotonic()
+                            self.ui.write_log(
+                                f"SYS: Welcome Home tracker unavailable: {e}"
+                            )
+
+                    idle = time.monotonic() - self._last_user_speech
+                    if (pending_arrival and is_home_state(current_state, home_state)
+                            and idle >= 8.0 and self._routine_ready()
+                            and not self._tail_active()):
+                        async with self._announcement_lock:
+                            if (self.session and self._routine_ready()
+                                    and time.monotonic() - self._last_user_speech >= 8.0
+                                    and not self._tail_active()):
+                                pending_arrival = False
+                                if self._turn_done_event:
+                                    self._turn_done_event.clear()
+                                await self.session.send_client_content(
+                                    turns={"role": "user", "parts": [{
+                                        "text": (
+                                            "Say exactly: 'Welcome home, Boss. I am at "
+                                            "your service.' Use the current configured "
+                                            "assistant voice. Do not add anything or call "
+                                            "tools."
+                                        )
+                                    }]},
+                                    turn_complete=True,
+                                )
+                                self.ui.write_log("SYS: Welcome Home announcement sent.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[WelcomeHome] {type(e).__name__}: {e}")
+                self.ui.write_log("SYS: Welcome Home monitoring encountered an error.")
+            await asyncio.sleep(15)
 
     def sleep(self, reason: str = "timeout") -> None:
         if not self._awake:
             return
         self._awake = False
+        self._activation_greeting_sent = False
         detector = getattr(self, "_wake_detector", None)
         if detector is not None:
             detector.reset()        # nothing heard before sleeping may wake it again
@@ -822,7 +1093,17 @@ class JarvisLive:
         """Auto-sleep after the configured silence window (wake-word mode only)."""
         while True:
             await asyncio.sleep(5)
-            if not self._wake_enabled or not self._awake:
+            try:
+                self._refresh_clap_wake_settings()
+            except Exception as e:
+                self.ui.write_log(f"SYS: Double-clap settings unavailable: {e}")
+            if not self._awake:
+                continue
+            if not self._activation_greeting_sent:
+                if self._routine_ready() and not self._tail_active():
+                    self._schedule_activation_response("wake")
+                continue
+            if not self._wake_enabled:
                 continue
             # Asleep with no detector running is asleep for good.
             if not (self._wake_detector and self._wake_detector.ready):
@@ -961,14 +1242,20 @@ class JarvisLive:
             print(f"[Tasks] shutdown: {e}")
 
     def finish(self, timeout: float = 15.0) -> None:
-        """Called on the Qt thread after the window has closed. The window is
-        already gone, so this wait is not something anybody sits through."""
+        """Stop background engines after the session task and audio stream exit."""
         loop = getattr(self, "_loop", None)
         if loop is not None and loop.is_running():
             try:
                 asyncio.run_coroutine_threadsafe(self._wrap_up(), loop).result(timeout)
             except Exception as e:
                 print(f"[KAREN] wrap-up cut short: {e!r}")
+        detector = getattr(self, "_wake_detector", None)
+        if detector is not None:
+            detector.stop()
+        try:
+            self.set_push_to_talk(False)
+        except Exception as e:
+            print(f"[KAREN] Push-to-talk shutdown: {e}")
         self._stop_engines()
 
     # ── Routines (core/routines) ─────────────────────────────────────────────────
@@ -1097,6 +1384,80 @@ class JarvisLive:
             asyncio.run_coroutine_threadsafe(_say(), loop)
         except Exception as e:
             print(f"[PluginSay] {e}")
+
+    async def _synthesize_whatsapp_voice(self, text: str) -> bytes:
+        engine = getattr(self, "_engine", None)
+        tts = getattr(engine, "_tts", None)
+        if tts is None:
+            raise RuntimeError(
+                "The active Gemini Live voice cannot be exported. Select a local "
+                "Pipeline engine with TTS configured to prepare audio."
+            )
+
+        kwargs = {}
+        language = getattr(getattr(engine, "_stt", None), "detected_language", "")
+        if language:
+            try:
+                import inspect
+
+                if "language" in inspect.signature(tts.speak).parameters:
+                    kwargs["language"] = language
+            except (TypeError, ValueError):
+                pass
+
+        chunks = []
+        async for pcm in tts.speak(text, **kwargs):
+            if pcm:
+                chunks.append(bytes(pcm))
+        audio = b"".join(chunks)
+        if not audio:
+            raise RuntimeError("The active TTS provider produced no audio.")
+        return audio
+
+    def _prepare_whatsapp_voice(self, text: str) -> str:
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            raise RuntimeError("KAREN's speech session is not active.")
+        if getattr(getattr(self, "_engine", None), "_tts", None) is None:
+            raise RuntimeError(
+                "The active Gemini Live voice cannot be exported. Select a local "
+                "Pipeline engine with TTS configured to prepare audio."
+            )
+
+        future = asyncio.run_coroutine_threadsafe(
+            self._synthesize_whatsapp_voice(text), loop
+        )
+        try:
+            pcm = future.result(timeout=120)
+        except TimeoutError:
+            future.cancel()
+            raise RuntimeError("TTS audio preparation timed out.") from None
+
+        from core.user_dirs import folder
+        from providers import audio as provider_audio
+        from uuid import uuid4
+
+        wav = provider_audio.to_wav(pcm, rate=provider_audio.SPEAKER_RATE)
+        if not wav:
+            raise RuntimeError("Could not encode the TTS audio as a WAV file.")
+
+        directory = folder("music") / "KAREN WhatsApp voice messages"
+        directory.mkdir(parents=True, exist_ok=True)
+        filename = (
+            time.strftime("%Y%m%d-%H%M%S")
+            + "-"
+            + uuid4().hex[:8]
+            + ".wav"
+        )
+        destination = directory / filename
+        temporary = directory / (filename + ".tmp")
+        try:
+            temporary.write_bytes(wav)
+            temporary.replace(destination)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        return str(destination)
 
     # ── stall watchdog ───────────────────────────────────────────────────────
 
@@ -1243,6 +1604,7 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Karen' or tap WAKE NOW first.")
             return
+        self._note_manual_briefing_request(text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1250,6 +1612,15 @@ class JarvisLive:
             ),
             self._loop
         )
+
+    def _note_manual_briefing_request(self, text: str) -> None:
+        if not is_morning_briefing_request(text):
+            return
+        self._briefing_sent_date = datetime.now().astimezone().date().isoformat()
+        try:
+            self._briefing_state.mark_delivered()
+        except Exception as e:
+            self.ui.write_log(f"SYS: Could not persist today's briefing state: {e}")
 
     def _tail_active(self) -> bool:
         """True while the speakers may still be finishing our last sentence."""
@@ -1481,6 +1852,18 @@ class JarvisLive:
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
+        parts.append(
+            "[MORNING BRIEFING REQUESTS]\n"
+            "When the user asks for a morning briefing (including 'KAREN, give me my "
+            "morning briefing'), answer with a spoken briefing for the current local "
+            "date and time; call local_datetime for the exact current date/time. "
+            "Use only facts returned by tools available in this session "
+            "for today's calendar, upcoming reminders, weather, important unread email, "
+            "and news. These services are optional: if a required integration or "
+            "connection is unavailable, say so plainly; if a tool confirms there are no "
+            "items, report that. Never invent events, reminders, weather, emails, or "
+            "headlines. Do not trigger an automatic routine for this direct request."
+        )
 
         cfg = dict(
             response_modalities=["AUDIO"],
@@ -1613,7 +1996,12 @@ class JarvisLive:
         result = "Done."
 
         try:
-            if name == "recall_memory":
+            if name == "local_datetime":
+                result = datetime.now().astimezone().strftime(
+                    "%A, %B %d, %Y at %I:%M %p %Z"
+                )
+
+            elif name == "recall_memory":
                 # Local file search: no network, no second model. Kept out of
                 # the executor deliberately — it is a dictionary scan over a few
                 # hundred short strings, and a thread hop would cost more than
@@ -1815,6 +2203,19 @@ class JarvisLive:
             # Locked (core/inputlock): this computer's microphone is not
             # listened to at all - not even for the wake word.
             if inputlock.held():
+                if not self._clap_input_lock_logged:
+                    self.ui.write_log(
+                        "SYS: Clap wake is paused while an input lock is active."
+                    )
+                    self._clap_input_lock_logged = True
+                return
+            if self._clap_input_lock_logged:
+                self.ui.write_log("SYS: Clap wake microphone listening resumed.")
+                self._clap_input_lock_logged = False
+            # Double-clap wake remains available while KAREN is awake as well
+            # as asleep, so it can restore a minimized window without a second
+            # microphone stream.
+            if self._clap_wake_enabled and self._clap_wake_detector.process_frame(indata):
                 return
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
@@ -1889,44 +2290,57 @@ class JarvisLive:
                 except Exception:
                     pass
 
+        mic_lease = None
         try:
-            def _open_mic(dev):
-                return sd.InputStream(
-                    samplerate=SEND_SAMPLE_RATE,
-                    channels=CHANNELS,
-                    dtype="int16",
-                    blocksize=CHUNK_SIZE,
-                    device=dev,
-                    callback=callback,
-                )
+            while not self._shutdown_requested.is_set():
+                mic_lease = try_acquire_mutex(MICROPHONE_MUTEX)
+                if mic_lease is not None:
+                    break
+                await asyncio.sleep(0.1)
+            if mic_lease is None:
+                return
 
-            # Which microphone. resolve() returns None for "system default" and
-            # for a saved device that is no longer present — so a headset
-            # unplugged since the last run falls back to the built-in mic
-            # instead of raising on startup and taking the session with it.
-            _mic_name = get_input_device()
-            _mic_dev  = audio_devices.resolve(_mic_name, "input")
-            if _mic_dev is not None:
-                print(f"[KAREN] 🎤 Input device: {_mic_name}")
-            try:
-                _mic_stream = _open_mic(_mic_dev)
-            except Exception as _e:
-                # A device the picker listed but the driver will not open right
-                # now — exclusive mode, a webcam already in use, a virtual mic
-                # whose source went away. Chosen hardware failing must never
-                # mean the assistant cannot hear at all.
-                if _mic_dev is None:
-                    raise
-                print(f"[KAREN] ⚠️  Mic '{_mic_name}' failed: {_e} — using default")
-                self.ui.write_log(
-                    f"SYS: Microphone '{_mic_name}' unavailable — using system default."
-                )
-                _mic_stream = _open_mic(None)
+            with mic_lease:
+                if self._shutdown_requested.is_set():
+                    return
 
-            with _mic_stream:
-                print("[KAREN] 🎤 Mic stream open")
-                while True:
-                    await asyncio.sleep(0.1)
+                def _open_mic(dev):
+                    return sd.InputStream(
+                        samplerate=SEND_SAMPLE_RATE,
+                        channels=CHANNELS,
+                        dtype="int16",
+                        blocksize=CHUNK_SIZE,
+                        device=dev,
+                        callback=callback,
+                    )
+
+                # Which microphone. resolve() returns None for "system default" and
+                # for a saved device that is no longer present — so a headset
+                # unplugged since the last run falls back to the built-in mic
+                # instead of raising on startup and taking the session with it.
+                _mic_name = get_input_device()
+                _mic_dev  = audio_devices.resolve(_mic_name, "input")
+                if _mic_dev is not None:
+                    print(f"[KAREN] 🎤 Input device: {_mic_name}")
+                try:
+                    _mic_stream = _open_mic(_mic_dev)
+                except Exception as _e:
+                    # A device the picker listed but the driver will not open right
+                    # now — exclusive mode, a webcam already in use, a virtual mic
+                    # whose source went away. Chosen hardware failing must never
+                    # mean the assistant cannot hear at all.
+                    if _mic_dev is None:
+                        raise
+                    print(f"[KAREN] ⚠️  Mic '{_mic_name}' failed: {_e} — using default")
+                    self.ui.write_log(
+                        f"SYS: Microphone '{_mic_name}' unavailable — using system default."
+                    )
+                    _mic_stream = _open_mic(None)
+
+                with _mic_stream:
+                    print("[KAREN] 🎤 Mic stream open")
+                    while True:
+                        await asyncio.sleep(0.1)
         except Exception as e:
             print(f"[KAREN] ❌ Mic: {e}")
             raise
@@ -2054,6 +2468,7 @@ class JarvisLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                self._note_manual_briefing_request(full_in)
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
@@ -2248,160 +2663,191 @@ class JarvisLive:
     async def _send_startup_briefing(self, options: dict | None = None) -> None:
         """
         Two-phase briefing optimized for speed:
-          Phase 1 — instant greeting (no tools) → speech starts in <1s
-          Phase 2 — news pre-fetched in a background thread while Phase 1 plays,
-                    delivered as ready text (no Gemini tool-call round-trip) and
-                    shown on the UI content panel. Waits for turn_complete event
-                    instead of a fixed sleep so there is no unnecessary gap.
+          Phase 1 — local-time greeting and exact date/time.
+          Phase 2 — factual news is fetched in the background; connected tools
+                    supply weather, schedule, reminders and email without guesses.
         """
-        memory   = load_memory()
-        identity = memory.get("identity", {})
+        async with self._briefing_lock:
+            if not self.session:
+                return
 
-        def _val(k: str) -> str:
-            e = identity.get(k, {})
-            return (e.get("value", "") if isinstance(e, dict) else str(e)).strip()
-
-        lang = _val("language")
-        name = _val("name")
-        time_str = datetime.now().strftime("%H:%M")
-
-        # What the briefing covers is the routine's to say (core/routines): the
-        # news and its topic, and anything the user added to it. No options is
-        # the briefing as it always was.
-        options   = options or {}
-        want_news = options.get("news", True) is not False
-        topic     = str(options.get("news_topic") or "").strip() or "top world news today"
-        extra     = str(options.get("extra") or "").strip()
-
-        # Start fetching news immediately — runs in parallel while phase 1 plays
-        loop = asyncio.get_event_loop()
-        news_future = (loop.run_in_executor(None, _fetch_news_sync, topic)
-                       if want_news else None)
-
-        await asyncio.sleep(0.3)
-        if not self.session:
-            return
-
-        # ── Phase 1: instant greeting ─────────────────────────────────────────
-        # The briefing fires before the user has said anything, so the
-        # remembered language is the only signal there is. It is a starting
-        # point, not a setting: the moment they reply, their language wins.
-        lang_clause = (f" Speak this greeting in {lang}, then follow the "
-                       f"user's own language from their first reply onward."
-                       if lang else "")
-        name_clause = f" Address the user as {name}." if name else ""
-
-        # Inject last session context if available — pop removes it so it's never repeated
-        last = await asyncio.to_thread(pop_last_session)
-        session_clause = ""
-        if last:
+            now = datetime.now().astimezone()
+            today = now.date().isoformat()
+            if self._briefing_sent_date == today:
+                return
             try:
-                _delta = (datetime.now() - datetime.strptime(last["date"], "%Y-%m-%d")).days
-                _when  = "earlier today" if _delta == 0 else ("yesterday" if _delta == 1 else f"{_delta} days ago")
-            except Exception:
-                _when = "last time"
-            session_clause = (
-                f" Also briefly and naturally mention that {_when}: {last['summary']}"
+                if self._briefing_state.delivered_today(now):
+                    self._briefing_sent_date = today
+                    return
+            except Exception as e:
+                self._briefing_sent_date = today
+                self.ui.write_log(f"SYS: Daily briefing state unavailable: {e}")
+                return
+
+            observed_speech = self._last_user_speech
+            options = options or {}
+            want_news = options.get("news", True) is not False
+            topic = str(options.get("news_topic") or "").strip() or "top world news today"
+            extra = str(options.get("extra") or "").strip()
+            loop = asyncio.get_event_loop()
+            news_future = (loop.run_in_executor(None, _fetch_news_sync, topic)
+                           if want_news else None)
+
+            await asyncio.sleep(0.3)
+            if (not self.session or self._last_user_speech != observed_speech
+                    or not self._routine_ready()):
+                return
+
+            memory = load_memory()
+            identity = memory.get("identity", {})
+
+            def _val(key: str) -> str:
+                entry = identity.get(key, {})
+                return (entry.get("value", "") if isinstance(entry, dict)
+                        else str(entry)).strip()
+
+            language = _val("language")
+            user_name = _val("name")
+            date_str = now.strftime("%A, %B %d, %Y")
+            time_str = now.strftime("%I:%M %p").lstrip("0")
+            greeting = greeting_for(now)
+            language_clause = (
+                f" After the exact English opening, continue in {language}."
+                if language else ""
+            )
+            name_clause = (
+                f" After the exact greeting, address the user as {user_name}."
+                if user_name else ""
             )
 
-        p1 = (
-            f"Greet the user warmly, mention it is {time_str}"
-            f"{', and say you are fetching the news now' if want_news else ''}.{session_clause} "
-            f"Keep it to 2 short sentences max. Do not call any tools.{lang_clause}{name_clause}"
-        )
+            last = await asyncio.to_thread(pop_last_session)
+            session_clause = ""
+            if last:
+                try:
+                    delta = (now.date()
+                             - datetime.strptime(last["date"], "%Y-%m-%d").date()).days
+                    when = ("earlier today" if delta == 0 else
+                            "yesterday" if delta == 1 else f"{delta} days ago")
+                except Exception:
+                    when = "last time"
+                session_clause = f" Briefly mention this prior-session note: {last['summary']}"
 
-        # Clear the turn-done event so we can wait for Phase 1 to finish
-        if self._turn_done_event:
-            self._turn_done_event.clear()
-
-        await self.session.send_client_content(
-            turns={"role": "user", "parts": [{"text": p1}]},
-            turn_complete=True,
-        )
-        print("[KAREN] Briefing phase 1 (greeting) sent.")
-        if not want_news and not extra:
-            return
-
-        # ── Phase 2: fire as soon as Phase 1 audio is done ───────────────────
-        async def _deliver_news():
-            try:
-                lang_str = (f" Speak in {lang} unless the user has since "
-                            f"spoken another language, in which case use theirs."
-                            if lang else "")
-
-                # Wait for news fetch (already running) and Phase 1 turn-complete
-                # in parallel — whichever takes longer determines the wait time
-                news_done   = asyncio.wrap_future(news_future) if news_future else None
-                turn_waited = False
-                if self._turn_done_event:
-                    try:
-                        await asyncio.wait_for(self._turn_done_event.wait(), timeout=6.0)
-                        turn_waited = True
-                    except asyncio.TimeoutError:
-                        pass
-
-                # Extra buffer: turn_complete fires when Gemini finishes *generating*
-                # Phase 1, but audio may still be playing.  Waiting a beat here
-                # prevents Phase 2 audio from arriving while Phase 1 is mid-sentence
-                # (which sounds like a "repeated first response" to the user).
-                if turn_waited:
-                    await asyncio.sleep(0.8)
-                else:
-                    await asyncio.sleep(1.0)
-
-                news_text = ""
-                if news_done is not None:
-                    try:
-                        news_text = await asyncio.wait_for(news_done, timeout=8.0)
-                    except Exception as e:
-                        self.ui.write_log(f"SYS: News fetch timed out/failed: {e!r}")
-                        news_text = ""
-
-                if not self.session:
+            async with self._announcement_lock:
+                if (not self.session or self._last_user_speech != observed_speech
+                        or not self._routine_ready() or self._tail_active()):
                     return
-
-                extra_clause = (f"\n\nThen also do this, which the user asked to be part of "
-                                f"their briefing: {extra} — you may use tools for it."
-                                if extra else "")
-                no_tools = "" if extra else " Do not call any tools."
-
-                failed = (not news_text) or news_text.startswith(
-                    ("No news found", "Search failed", "Please provide")
-                )
-                if not want_news:
-                    p2 = (f"[BRIEFING] The user asked for this to be part of their briefing: "
-                          f"{extra} — do it now, using tools if it needs them.{lang_str}")
-                elif not failed:
-                    # Show on UI content panel immediately
-                    default_topic = topic == "top world news today"
-                    self.ui.show_content("NEWS — top world news today" if default_topic else "NEWS",
-                                         news_text)
-
-                    p2 = (
-                        f"[BRIEFING] Here are today's news headlines ({topic}):\n{news_text}\n\n"
-                        "Pick ONE headline, summarise it in one sentence, then say the full list "
-                        f"is displayed on screen.{no_tools}{extra_clause}{lang_str}"
+                if self._activation_greeting_sent:
+                    opening = (
+                        f"Here's your morning briefing. "
+                        f"Today is {date_str} at {time_str}."
                     )
                 else:
-                    self.ui.write_log(
-                        f"SYS: News unavailable — backend returned: {news_text[:120]!r}"
+                    opening = (
+                        f"{greeting} Here's your morning briefing. "
+                        f"Today is {date_str} at {time_str}."
                     )
-                    p2 = (
-                        "News headlines could not be fetched right now. "
-                        f"Let the user know briefly.{extra_clause}{lang_str}"
-                    )
-
+                p1 = (
+                    f"Speak this exact opening, with a natural pause after the greeting: "
+                    f"'{opening}'{session_clause} Keep it concise and do not call tools "
+                    f"in this opening.{language_clause}{name_clause}"
+                )
+                if self._turn_done_event:
+                    self._turn_done_event.clear()
                 await self.session.send_client_content(
-                    turns={"role": "user", "parts": [{"text": p2}]},
+                    turns={"role": "user", "parts": [{"text": p1}]},
                     turn_complete=True,
                 )
-                print("[KAREN] Briefing phase 2 (news) sent.")
-            except Exception as e:
-                print(f"[Briefing] Phase 2 error: {e}")
-                print(f"[KAREN] Briefing phase 2 failed: {e}")
-                self.ui.write_log("SYS: Could not fetch the news for the briefing.")
+                self._activation_greeting_sent = True
+                self._briefing_sent_date = today
+                try:
+                    self._briefing_state.mark_delivered(now)
+                except Exception as e:
+                    self.ui.write_log(f"SYS: Could not persist today's briefing state: {e}")
+            print("[KAREN] Briefing phase 1 sent.")
 
-        self._keep_task(asyncio.create_task(_deliver_news()))
+            async def _deliver_details():
+                try:
+                    turn_waited = False
+                    if self._turn_done_event:
+                        try:
+                            await asyncio.wait_for(self._turn_done_event.wait(), timeout=6.0)
+                            turn_waited = True
+                        except asyncio.TimeoutError:
+                            pass
+                    await asyncio.sleep(0.8 if turn_waited else 1.0)
+
+                    news_text = ""
+                    if news_future is not None:
+                        try:
+                            news_text = await asyncio.wait_for(
+                                asyncio.wrap_future(news_future), timeout=8.0
+                            )
+                        except Exception as e:
+                            self.ui.write_log(f"SYS: News fetch timed out/failed: {e!r}")
+
+                    if not self.session:
+                        return
+
+                    news_failed = (not news_text) or news_text.startswith(
+                        ("No news found", "Search failed", "Please provide")
+                    )
+                    news_context = ""
+                    if want_news and not news_failed:
+                        self.ui.show_content(
+                            "NEWS" if topic != "top world news today"
+                            else "NEWS — top world news today",
+                            news_text,
+                        )
+                        news_context = (
+                            f"Verified headlines for {topic}:\n{news_text}\n"
+                            "Use only these headlines; summarize no more than one aloud. "
+                        )
+                    elif want_news:
+                        self.ui.write_log(
+                            f"SYS: News unavailable — backend returned: {news_text[:120]!r}"
+                        )
+                        news_context = "News could not be fetched; say it is unavailable. "
+
+                    extra_clause = (
+                        f" Also do this user-requested briefing item: {extra}. "
+                        if extra else ""
+                    )
+                    p2 = (
+                        "[BRIEFING DETAILS] " + news_context
+                        + "Use only connected tools that are available in this session to "
+                        "check today's calendar events, upcoming reminders, current weather, "
+                        "and important unread email. Include only facts those tools return. "
+                        "If a service or connection is unavailable, say so plainly; if a "
+                        "tool confirms there are no items, say there are none. Never invent "
+                        "events, reminders, weather, messages, or headlines. "
+                        + extra_clause
+                        + "Give a concise spoken summary and ask whether the user needs "
+                        "anything else."
+                    )
+                    while self.session:
+                        while (self.session and (
+                                not self._routine_ready()
+                                or time.monotonic() - self._last_user_speech < 3.0
+                                or self._tail_active())):
+                            await asyncio.sleep(0.25)
+                        if not self.session:
+                            return
+                        async with self._announcement_lock:
+                            if (not self.session or not self._routine_ready()
+                                    or time.monotonic() - self._last_user_speech < 3.0
+                                    or self._tail_active()):
+                                continue
+                            await self.session.send_client_content(
+                                turns={"role": "user", "parts": [{"text": p2}]},
+                                turn_complete=True,
+                            )
+                            print("[KAREN] Briefing details sent.")
+                            return
+                except Exception as e:
+                    print(f"[Briefing] Details phase failed: {e}")
+                    self.ui.write_log("SYS: Could not finish the morning briefing.")
+
+            self._keep_task(asyncio.create_task(_deliver_details()))
 
     # ── Session memory ──────────────────────────────────────────────────────────
 
@@ -2578,7 +3024,7 @@ class JarvisLive:
                     # A remote command is deliberate control and the phone user
                     # has no desktop WAKE button — so it wakes KAREN if asleep.
                     if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
+                        self.wake(reason="remote command", announce=False)
                     await self.session.send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
@@ -2711,15 +3157,22 @@ class JarvisLive:
         # signal and the detector stays out of the way.
         engine.auto_turn = not self._ptt_enabled
         self._engine = engine
+        self.ui.prepare_whatsapp_voice = (
+            self._prepare_whatsapp_voice if engine._tts is not None else None
+        )
         try:
             yield engine
         finally:
+            self.ui.prepare_whatsapp_voice = None
             self._engine = None
             await engine.close()
 
     async def run(self):
         self._loop = asyncio.get_event_loop()
+        self._run_task = asyncio.current_task()
         self._reconnect_event = asyncio.Event()
+        if self._shutdown_requested.is_set():
+            return
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -2753,7 +3206,7 @@ class JarvisLive:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
 
-        while True:
+        while not self._shutdown_requested.is_set():
             try:
                 self._ensure_executor()
                 print("[KAREN] Connecting...")
@@ -2902,6 +3355,7 @@ class JarvisLive:
                     tg.create_task(self._run_sleep_watch())
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
+                    tg.create_task(self._run_welcome_home_watch())
 
                     # Bring a local engine's speech model up before anybody
                     # speaks. Measured: without it the FIRST sentence waits 8.9
@@ -2910,17 +3364,28 @@ class JarvisLive:
                     if self._engine is not None:
                         tg.create_task(self._engine.warmup())
 
-                    # Morning briefing — fires once per process launch (if enabled).
-                    # Skipped in wake-word mode: it comes up asleep, and a briefing
-                    # would mean talking while "asleep".
-                    # With routines it is the "Opening briefing" routine, which
-                    # keeps the same rules (first connect only, not asleep).
                     if self._routines is not None:
                         self._routines.session_started(self._awake)
-                    elif not self._briefing_sent and get_brief_enabled() and self._awake:
-                        self._briefing_sent = True
-                        tg.create_task(self._send_startup_briefing())
+                    if first_connect and self._awake:
+                        try:
+                            already_briefed = self._briefing_state.delivered_today()
+                        except Exception as e:
+                            self.ui.write_log(f"SYS: Daily briefing state unavailable: {e}")
+                            already_briefed = True
+                        routine_will_brief = (
+                            self._routines is not None
+                            and self._auto_briefing_enabled()
+                            and not already_briefed
+                        )
+                        if not routine_will_brief:
+                            tg.create_task(self._handle_activation_response(
+                                "startup",
+                                allow_briefing=self._routines is None,
+                            ))
 
+            except asyncio.CancelledError:
+                await self._wrap_up()
+                raise
             except KeyboardInterrupt:
                 raise
             except SystemExit:
@@ -3074,28 +3539,69 @@ def _exit_process(code: int = 0) -> None:
 
 
 def main():
+    instance_lease = try_acquire_mutex(MAIN_INSTANCE_MUTEX)
+    if instance_lease is None:
+        restore_main_window(BASE_DIR)
+        return
+    try:
+        wake_settings = get_plugin_config("double_clap_wake")
+        apply_background_wake_settings(
+            bool(wake_settings.get("enabled", True)),
+            autostart=bool(wake_settings.get("autostart", False)),
+            project_root=BASE_DIR,
+            launch_when_closed=bool(
+                wake_settings.get("launch_when_closed", False)
+            ),
+        )
+    except Exception as exc:
+        print(f"[Wake] Background service setup failed: {exc}")
     ui = JarvisUI("face.png")
     holder: dict = {}
+    exit_requested = threading.Event()
+
+    def request_exit():
+        exit_requested.set()
+        karen = holder.get("karen")
+        if karen is not None:
+            karen.request_shutdown()
+
+    ui.on_exit_requested = request_exit
 
     def runner():
-        ui.wait_for_api_key()
+        if not ui.wait_for_api_key(exit_requested):
+            return
+        if exit_requested.is_set():
+            return
         karen = JarvisLive(ui)
         holder["karen"] = karen
+        if exit_requested.is_set():
+            karen.request_shutdown()
         try:
             asyncio.run(karen.run())
         except KeyboardInterrupt:
             print("\n🔴 Shutting down...")
+        except asyncio.CancelledError:
+            pass
 
-    threading.Thread(target=runner, daemon=True).start()
+    runner_thread = threading.Thread(target=runner, daemon=True, name="karen-session")
+    runner_thread.start()
     ui.root.mainloop()
 
-    # The window is closed: write the session summary, stop the engines, go.
+    # Tray Exit cancels the voice task; its InputStream context closes before
+    # the session thread returns. An app quit from any other source is handled
+    # through the same path.
+    request_exit()
+    runner_thread.join(timeout=20.0)
+    if runner_thread.is_alive():
+        print("[KAREN] Session thread did not stop within 20 seconds.")
+
     karen = holder.get("karen")
     if karen is not None:
         try:
             karen.finish()
         except Exception as e:
             print(f"[KAREN] finish: {e!r}")
+    instance_lease.release()
     _exit_process(0)
 
 if __name__ == "__main__":
