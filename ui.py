@@ -101,6 +101,7 @@ class JarvisUI:
     def __init__(self, face_path: str, size=None):
         _apply_ui_scale()
         self._app = QApplication.instance() or QApplication(sys.argv)
+        self._app.setQuitOnLastWindowClosed(False)
         self._app.setStyle("Fusion")
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
@@ -158,6 +159,22 @@ class JarvisUI:
     @on_audio_device_change.setter
     def on_audio_device_change(self, cb):
         self._win.on_audio_device_change = cb
+
+    @property
+    def on_double_clap_toggle(self):
+        return self._win.on_double_clap_toggle
+
+    @on_double_clap_toggle.setter
+    def on_double_clap_toggle(self, cb):
+        self._win.on_double_clap_toggle = cb
+
+    @property
+    def on_exit_requested(self):
+        return self._win.on_exit_requested
+
+    @on_exit_requested.setter
+    def on_exit_requested(self, cb):
+        self._win.on_exit_requested = cb
 
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
@@ -258,9 +275,20 @@ class JarvisUI:
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
 
-    def wait_for_api_key(self):
+    def restore_window(self) -> None:
+        """Thread-safe: restore and focus KAREN's window."""
+        self._win._restore_sig.emit()
+
+    def set_double_clap_wake_enabled(self, enabled: bool) -> None:
+        """Thread-safe: sync the tray toggle with saved plugin settings."""
+        self._win._tray_clap_state_sig.emit(bool(enabled))
+
+    def wait_for_api_key(self, stop_event=None) -> bool:
         while not self._win._ready:
+            if stop_event is not None and stop_event.is_set():
+                return False
             time.sleep(0.1)
+        return True
 
     def show_content(self, title: str, text: str):
         """Thread-safe: display content in the panel below the HUD."""

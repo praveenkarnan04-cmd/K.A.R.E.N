@@ -235,6 +235,8 @@ you.
 | 🧠 Persistent Memory | Deeply remembers projects, preferences, and personal context across sessions |
 | ⌨️ Hybrid Input | Seamlessly switch between keyboard typing and voice commands |
 | 🌅 Opening Briefing | Greets you, reads the time, recaps last time, and fetches the news — a routine now: pick its topic, add to it, or give it a time |
+| 👋 Intelligent Greetings & Briefings | Time-aware greetings on activation; a persistent once-daily spoken briefing with only connected, verified service data |
+| 🏠 Welcome Home | Optional Home Assistant tracker monitoring; announces only a confirmed away-to-home transition and waits until KAREN is idle |
 | 🔔 Check-ins | Time-aware, context-aware check-ins after a quiet spell — what they may be about is a list you can change |
 | 🗓️ Session Memory | Summarises each conversation and mentions it naturally next morning — consumed after use, never repeats |
 | 👁️‍🗨️ Background Monitoring | User-configured topic watching — checks for new headlines once a day and alerts naturally |
@@ -245,7 +247,7 @@ you.
 | ⏰ Smart Reminders | OS-native scheduled notifications (Windows Task Scheduler / macOS LaunchAgent / Linux systemd) — and said aloud at that moment while the assistant is running |
 | 📂 File Processor | Read, summarize, and answer questions about local files |
 | 🌐 Browser Control | Open URLs, navigate tabs, and interact with the browser by voice |
-| 📨 Send Message | Compose and send messages through WhatsApp, Telegram, and more |
+| 📨 Send Message | Official WhatsApp drafts plus clearly marked experimental desktop sending; other messaging paths remain available |
 | 🖱️ Desktop Control | Taskbar, window management, and desktop-level operations |
 | 🧑‍💻 Silent Language Memory | Detects spoken language on first use — all future sessions adapt automatically |
 | 📱 Remote Dashboard | Control the assistant from your phone via QR code pairing |
@@ -259,6 +261,72 @@ you.
 | 🎚️ Per-Device Volume | The output slider belongs to the speaker you picked, not to whatever the system calls default |
 | 🎤 Prove It Hears You | A TEST button with a live meter — the one check an automated probe on silence can never make |
 | 🪪 Assistant Customization | Change the assistant name, your name, voice, and colour from the UI — takes effect immediately |
+
+---
+
+### WhatsApp personal-account compatibility
+
+KAREN does not connect to a personal WhatsApp session or store WhatsApp
+credentials. **Open**, **reconnect**, **contact search**, and **read messages**
+open the official WhatsApp Web page for you to use directly. The `wa.me` Click
+to Chat action can prefill a message for an international phone number, but it
+does not send it: check the recipient and text in WhatsApp and press **Send**
+yourself. The number and draft text are included in the official WhatsApp link.
+KAREN cannot resolve names from your contacts, inspect chat contents, or verify
+login/delivery status.
+
+Personal WhatsApp exposes no supported interface for KAREN to send native voice
+notes, place or control voice calls, detect incoming/missed calls, or access call
+audio. When the local Pipeline TTS provider is active, KAREN can prepare its
+configured voice as a WAV file in the user's Music folder; attach it to the
+intended WhatsApp conversation manually. WhatsApp may show it as an audio or
+document attachment, not as a native push-to-talk voice note. The default Gemini
+Live voice is not exportable; switch to the Pipeline engine and configure TTS
+before requesting audio preparation.
+
+**Busy Mode is a local notification-only preference, not call assistance.** It
+does not install a listener, detect callers, or answer, record, or speak to
+anyone. Keep WhatsApp and Windows notifications enabled and check them directly.
+The WhatsApp Business Platform is a separate business-account integration and
+does not provide this desktop assistant access to a personal account.
+
+The existing `send_message` WhatsApp desktop-automation path remains available
+as an **experimental** option, enabled by default for compatibility. You can
+turn it off with **Allow experimental desktop sending** in
+**⚙ → PLUGIN SETTINGS → WHATSAPP**. The verification driver is not included in
+this project; the legacy fallback uses desktop keystrokes and reports the
+result as unverified. Every WhatsApp text send now requires a separate on-screen
+confirmation showing the recipient and exact message. Use it only for an
+explicit send request with a clear recipient and message. No new dependencies
+are required.
+
+---
+
+### Intelligent greetings, briefings, and Welcome Home
+
+KAREN greets you using the computer's local time when it becomes active or is
+woken. The opening briefing includes the exact local date and time, and runs no
+more than once per local day across restarts. A direct request such as
+*"KAREN, give me my morning briefing"* is always handled; it also prevents a
+later automatic duplicate that day. Weather, calendar events, reminders, unread
+email, and news are included only when their existing tools and connections
+provide facts. Missing services are reported as unavailable. No additional
+Python dependencies are required.
+
+Welcome Home is opt-in. Open **⚙ → PLUGIN SETTINGS → WELCOME HOME**, configure
+your Home Assistant URL, a long-lived access token, and a `person.*` or
+`device_tracker.*` entity, then enable the switch. Set the home-zone location in
+Home Assistant and enter the entity state for that zone (usually `home`) in
+KAREN. KAREN establishes the tracker's initial state silently, then announces
+only an observed away-to-home change. It waits until the assistant is awake,
+unlocked, and idle before speaking. The token is saved through KAREN's existing
+local plugin-settings store and is never sent anywhere except the configured
+Home Assistant server.
+
+Owner and unknown-speaker greeting text can be edited in CUSTOMISE. These
+values are stored locally only; KAREN currently has no speaker-verification
+model or enrollment flow, so it does not identify speakers or play these greetings
+automatically.
 
 ---
 
